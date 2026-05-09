@@ -1,0 +1,1117 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Miner's Quest – Стикмен, инвентарь и крафт</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: #1a1a1a; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; font-family: 'Courier New', monospace; }
+        canvas { display: block; image-rendering: crisp-edges; background: #5a8f3d; max-width: 100vw; max-height: 100vh; object-fit: contain; }
+    </style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+    (function() {
+        "use strict";
+
+        // ===================== КОНСТАНТЫ =====================
+        const TILE_SIZE = 32;
+        const MAP_WIDTH = 30;
+        const MAP_HEIGHT = 20;
+        const CANVAS_WIDTH = MAP_WIDTH * TILE_SIZE;
+        const CANVAS_HEIGHT = MAP_HEIGHT * TILE_SIZE;
+        const PLAYER_RADIUS = 12;
+        const BASE_SPEED = 150;
+
+        const TILE_GRASS = 0, TILE_STONE = 1, TILE_TREE = 2, TILE_WATER = 3;
+
+        const RESOURCE_TYPES = {
+            stone: { name: 'Камень', color: '#9e9e9e', money: 10, time: 2.0 },
+            wood:  { name: 'Дерево', color: '#6b8e23', money: 15, time: 2.0 },
+            gold:  { name: 'Золото', color: '#ffd700', money: 30, time: 3.0 },
+            diamond: { name: 'Алмаз', color: '#b9f2ff', money: 60, time: 4.0 }
+        };
+
+        const ANIMAL_TYPES = {
+            chicken: { name: 'Курица', color: '#f9a825', drop: 'meat', dropAmount: 1, money: 5, time: 1.5 }
+        };
+
+        const SKINS = [
+            { id: 'default', name: 'Стандарт', cost: 0, level: 1, colorBody: '#ff9800', colorHead: '#ff9800', hat: null },
+            { id: 'blue', name: 'Синий стикмен', cost: 100, level: 1, colorBody: '#2196f3', colorHead: '#2196f3', hat: null },
+            { id: 'red', name: 'Красный стикмен', cost: 150, level: 2, colorBody: '#f44336', colorHead: '#f44336', hat: null },
+            { id: 'cowboy', name: 'Ковбой', cost: 200, level: 3, colorBody: '#8d6e63', colorHead: '#ffcc80', hat: 'cowboy' },
+            { id: 'knight', name: 'Рыцарь', cost: 300, level: 4, colorBody: '#607d8b', colorHead: '#cfd8dc', hat: 'helmet' }
+        ];
+
+        const CRAFT_RECIPES = [
+            { name: 'Зелье скорости', desc: 'Временно ускоряет на 50% (30 сек)', cost: { stone: 10, wood: 5 }, effect: 'speed_boost' },
+            { name: 'Каменная броня', desc: 'Уменьшает время добычи на 20% навсегда', cost: { stone: 20, wood: 10 }, effect: 'mining_boost' },
+            { name: 'Золотая кирка', desc: 'Удваивает добычу золота', cost: { gold: 5, diamond: 2 }, effect: 'gold_pickaxe' }
+        ];
+
+        const PRICE_SPEED = 50;
+        const PRICE_MINING = 80;
+        const PRICE_BONUS = 100;
+        const PRICE_TOOL_STONE = 120;
+        const PRICE_TOOL_WOOD = 150;
+        const PRICE_TOOL_GOLD = 200;
+        const MAX_MINING = 3;
+        const BASE_TARGET = 200;
+        const TARGET_PER_LEVEL = 100;
+
+        // ===================== СОСТОЯНИЕ =====================
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        canvas.width = CANVAS_WIDTH;
+        canvas.height = CANVAS_HEIGHT;
+
+        const STATE_MENU = 'menu', STATE_PLAYING = 'playing', STATE_PAUSED = 'paused', STATE_SHOP = 'shop', STATE_HOWTO = 'howto';
+        let gameState = STATE_MENU;
+
+        const keys = {};
+
+        let player = {
+            x: CANVAS_WIDTH/2, y: CANVAS_HEIGHT/2,
+            radius: PLAYER_RADIUS,
+            speed: BASE_SPEED,
+            dirX: 0, dirY: 1,
+            walkCycle: 0
+        };
+
+        let inventory = {
+            stone: 0,
+            wood: 0,
+            gold: 0,
+            diamond: 0,
+            meat: 0
+        };
+
+        let map = [];
+        let resources = [];
+        let animals = [];
+        let activeMining = null;
+        let flyingTexts = [];
+        let balance = 0;
+
+        let upgrades = {
+            speed: 0,
+            mining: 0,
+            bonus: false,
+            tools: { stone: false, wood: false, gold: false }
+        };
+
+        let equippedSkin = 'default';
+        let ownedSkins = ['default'];
+
+        let gameWasStarted = false;
+        let currentLevel = 1;
+        let targetMoney = BASE_TARGET;
+        let portal = null;
+
+        let speedBoostTimer = 0;
+        let miningBoostActive = false;
+        let goldPickaxeActive = false;
+
+        let audioCtx = null;
+        let soundEnabled = true;
+
+        // ===================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ =====================
+        function getCanvasCoords(e) {
+            const rect = canvas.getBoundingClientRect();
+            return {
+                x: (e.clientX - rect.left) * (canvas.width / rect.width),
+                y: (e.clientY - rect.top) * (canvas.height / rect.height)
+            };
+        }
+
+        function isTileWalkable(tx, ty) {
+            if (tx < 0 || tx >= MAP_WIDTH || ty < 0 || ty >= MAP_HEIGHT) return false;
+            return map[ty][tx] === TILE_GRASS;
+        }
+
+        function collidesWithWorld(x, y, radius) {
+            const left = x - radius, right = x + radius, top = y - radius, bottom = y + radius;
+            const startTX = Math.floor(left / TILE_SIZE), endTX = Math.floor(right / TILE_SIZE);
+            const startTY = Math.floor(top / TILE_SIZE), endTY = Math.floor(bottom / TILE_SIZE);
+            for (let ty = startTY; ty <= endTY; ty++) {
+                for (let tx = startTX; tx <= endTX; tx++) {
+                    if (!isTileWalkable(tx, ty)) return true;
+                }
+            }
+            return false;
+        }
+
+        function tryMove(dx, dy) {
+            let newX = player.x + dx, newY = player.y + dy;
+            if (!collidesWithWorld(newX, player.y, player.radius)) player.x = newX;
+            if (!collidesWithWorld(player.x, newY, player.radius)) player.y = newY;
+        }
+
+        function addResource(type, amount = 1) {
+            if (inventory.hasOwnProperty(type)) {
+                inventory[type] += amount;
+            } else if (type === 'meat') {
+                inventory.meat += amount;
+            }
+        }
+
+        function canCraft(recipe) {
+            for (let [res, amount] of Object.entries(recipe.cost)) {
+                if ((inventory[res] || 0) < amount) return false;
+            }
+            return true;
+        }
+
+        function craft(recipe) {
+            for (let [res, amount] of Object.entries(recipe.cost)) {
+                inventory[res] -= amount;
+            }
+            if (recipe.effect === 'speed_boost') {
+                speedBoostTimer = 30;
+            } else if (recipe.effect === 'mining_boost') {
+                miningBoostActive = true;
+            } else if (recipe.effect === 'gold_pickaxe') {
+                goldPickaxeActive = true;
+            }
+            saveGame();
+        }
+
+        function generateMap(level) {
+            map = Array.from({ length: MAP_HEIGHT }, () => Array(MAP_WIDTH).fill(TILE_GRASS));
+            const centerTX = Math.floor(MAP_WIDTH/2), centerTY = Math.floor(MAP_HEIGHT/2);
+            const obstaclePercent = Math.min(0.3, 0.1 + level * 0.02);
+            const maxObstacles = Math.floor(MAP_WIDTH * MAP_HEIGHT * obstaclePercent);
+            let placed = 0;
+            while (placed < maxObstacles) {
+                const tx = Math.floor(Math.random() * MAP_WIDTH);
+                const ty = Math.floor(Math.random() * MAP_HEIGHT);
+                if (Math.abs(tx - centerTX) <= 1 && Math.abs(ty - centerTY) <= 1) continue;
+                if (map[ty][tx] !== TILE_GRASS) continue;
+                const types = [TILE_STONE, TILE_TREE, TILE_WATER];
+                map[ty][tx] = types[Math.floor(Math.random() * types.length)];
+                placed++;
+            }
+        }
+
+        function generateResources(level) {
+            resources = [];
+            const centerTX = Math.floor(MAP_WIDTH/2), centerTY = Math.floor(MAP_HEIGHT/2);
+            for (let typeKey in RESOURCE_TYPES) {
+                if (typeKey === 'diamond' && level < 3) continue;
+                let baseCount = 8 + level;
+                if (typeKey === 'diamond') baseCount = Math.max(1, Math.floor(level / 2));
+                let count = baseCount + Math.floor(Math.random() * 3);
+                let attempts = 0;
+                let placed = 0;
+                while (placed < count && attempts < 500) {
+                    const tx = Math.floor(Math.random() * MAP_WIDTH);
+                    const ty = Math.floor(Math.random() * MAP_HEIGHT);
+                    if (Math.abs(tx - centerTX) <= 1 && Math.abs(ty - centerTY) <= 1) { attempts++; continue; }
+                    if (map[ty][tx] !== TILE_GRASS) { attempts++; continue; }
+                    if (resources.some(r => r.tx === tx && r.ty === ty)) { attempts++; continue; }
+                    resources.push({
+                        type: typeKey,
+                        tx, ty,
+                        state: 'idle',
+                        respawnTimer: 0,
+                        particleTimer: 0
+                    });
+                    placed++;
+                    attempts++;
+                }
+            }
+        }
+
+        function generateAnimals(level) {
+            animals = [];
+            const count = 3 + level;
+            const centerTX = Math.floor(MAP_WIDTH/2), centerTY = Math.floor(MAP_HEIGHT/2);
+            for (let i = 0; i < count; i++) {
+                let tx, ty, attempts = 0;
+                do {
+                    tx = Math.floor(Math.random() * MAP_WIDTH);
+                    ty = Math.floor(Math.random() * MAP_HEIGHT);
+                    attempts++;
+                } while ((Math.abs(tx - centerTX) <= 2 && Math.abs(ty - centerTY) <= 2) || !isTileWalkable(tx, ty) || animals.some(a => a.tx === tx && a.ty === ty) && attempts < 100);
+                animals.push({
+                    type: 'chicken',
+                    tx, ty,
+                    moveTimer: Math.random() * 2,
+                    dirX: Math.random() > 0.5 ? 1 : -1,
+                    dirY: Math.random() > 0.5 ? 1 : -1,
+                    state: 'idle'
+                });
+            }
+        }
+
+        function getResourceAt(tx, ty) {
+            return resources.find(r => r.tx === tx && r.ty === ty && r.state !== 'respawning');
+        }
+
+        function getAnimalAt(tx, ty) {
+            return animals.find(a => a.tx === tx && a.ty === ty);
+        }
+
+        function findNearbyResource() {
+            const ptx = Math.floor(player.x / TILE_SIZE), pty = Math.floor(player.y / TILE_SIZE);
+            let closest = null, minDist = Infinity;
+            for (let dy = -1; dy <= 1; dy++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                    const tx = ptx + dx, ty = pty + dy;
+                    const res = getResourceAt(tx, ty);
+                    if (res && res.state === 'idle') {
+                        const cx = tx * TILE_SIZE + TILE_SIZE/2, cy = ty * TILE_SIZE + TILE_SIZE/2;
+                        const d = Math.hypot(player.x - cx, player.y - cy);
+                        if (d < minDist) { minDist = d; closest = res; }
+                    }
+                }
+            }
+            return closest && minDist <= TILE_SIZE * 1.5 ? closest : null;
+        }
+
+        function findNearbyAnimal() {
+            const ptx = Math.floor(player.x / TILE_SIZE), pty = Math.floor(player.y / TILE_SIZE);
+            let closest = null, minDist = Infinity;
+            for (let dy = -1; dy <= 1; dy++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                    const tx = ptx + dx, ty = pty + dy;
+                    const animal = getAnimalAt(tx, ty);
+                    if (animal) {
+                        const cx = tx * TILE_SIZE + TILE_SIZE/2, cy = ty * TILE_SIZE + TILE_SIZE/2;
+                        const d = Math.hypot(player.x - cx, player.y - cy);
+                        if (d < minDist) { minDist = d; closest = animal; }
+                    }
+                }
+            }
+            return closest && minDist <= TILE_SIZE * 1.5 ? closest : null;
+        }
+
+        function startMining(resource) {
+            const cfg = RESOURCE_TYPES[resource.type];
+            let duration = cfg.time;
+            if (miningBoostActive) duration *= 0.8;
+            duration = Math.max(0.5, duration - upgrades.mining * 0.5);
+            resource.state = 'mining';
+            activeMining = { resource, startTime: performance.now() / 1000, duration };
+        }
+
+        function startHunting(animal) {
+            const cfg = ANIMAL_TYPES[animal.type];
+            let duration = cfg.time;
+            animal.state = 'hunting';
+            activeMining = { animal, startTime: performance.now() / 1000, duration };
+        }
+
+        function finishMining() {
+            if (activeMining.resource) {
+                const res = activeMining.resource;
+                const cfg = RESOURCE_TYPES[res.type];
+                let amount = 1;
+                if (upgrades.tools.stone && res.type === 'stone') amount *= 2;
+                if (upgrades.tools.wood && res.type === 'wood') amount *= 2;
+                if (upgrades.tools.gold && res.type === 'gold') amount *= 2;
+                if (goldPickaxeActive && res.type === 'gold') amount *= 2;
+                addResource(res.type, amount);
+                flyingTexts.push({
+                    text: `+${amount} ${cfg.name}`,
+                    x: res.tx * TILE_SIZE + TILE_SIZE/2,
+                    y: res.ty * TILE_SIZE + TILE_SIZE/2,
+                    life: 1.0
+                });
+                res.state = 'respawning';
+                res.respawnTimer = 15 + currentLevel * 2;
+                playCollectSound(res.type);
+            } else if (activeMining.animal) {
+                const animal = activeMining.animal;
+                const cfg = ANIMAL_TYPES[animal.type];
+                addResource(cfg.drop, cfg.dropAmount);
+                flyingTexts.push({
+                    text: `+${cfg.dropAmount} ${cfg.name}`,
+                    x: animal.tx * TILE_SIZE + TILE_SIZE/2,
+                    y: animal.ty * TILE_SIZE + TILE_SIZE/2,
+                    life: 1.0
+                });
+                animals = animals.filter(a => a !== animal);
+                playCollectSound('meat');
+            }
+            activeMining = null;
+            saveGame();
+            checkPortalSpawn();
+        }
+
+        function checkPortalSpawn() {
+            if (portal) return;
+            if (balance >= targetMoney) {
+                for (let attempt = 0; attempt < 100; attempt++) {
+                    const tx = Math.floor(Math.random() * MAP_WIDTH);
+                    const ty = Math.floor(Math.random() * MAP_HEIGHT);
+                    if (!isTileWalkable(tx, ty)) continue;
+                    const cx = tx * TILE_SIZE + TILE_SIZE/2, cy = ty * TILE_SIZE + TILE_SIZE/2;
+                    if (Math.hypot(player.x - cx, player.y - cy) < TILE_SIZE * 4) continue;
+                    portal = { tx, ty };
+                    break;
+                }
+            }
+        }
+
+        function updateResources(dt) {
+            for (let res of resources) {
+                if (res.state === 'respawning') {
+                    res.respawnTimer -= dt;
+                    if (res.respawnTimer <= 0) res.state = 'idle';
+                }
+                if (res.state === 'idle') {
+                    res.particleTimer = (res.particleTimer + dt) % 1;
+                }
+            }
+        }
+
+        function updateAnimals(dt) {
+            for (let animal of animals) {
+                if (animal.state === 'hunting') continue;
+                animal.moveTimer -= dt;
+                if (animal.moveTimer <= 0) {
+                    animal.moveTimer = 1 + Math.random() * 3;
+                    animal.dirX = Math.random() > 0.5 ? 1 : -1;
+                    animal.dirY = Math.random() > 0.5 ? 1 : -1;
+                }
+                const newTX = animal.tx + (animal.dirX > 0 ? 1 : -1) * (Math.random() < 0.02 ? 1 : 0);
+                const newTY = animal.ty + (animal.dirY > 0 ? 1 : -1) * (Math.random() < 0.02 ? 1 : 0);
+                if (newTX >= 0 && newTX < MAP_WIDTH && newTY >= 0 && newTY < MAP_HEIGHT && isTileWalkable(newTX, newTY) && !getAnimalAt(newTX, newTY)) {
+                    animal.tx = newTX;
+                    animal.ty = newTY;
+                }
+            }
+            if (animals.length < 3 + currentLevel && Math.random() < 0.01) {
+                const tx = Math.floor(Math.random() * MAP_WIDTH);
+                const ty = Math.floor(Math.random() * MAP_HEIGHT);
+                if (isTileWalkable(tx, ty) && !getAnimalAt(tx, ty)) {
+                    animals.push({
+                        type: 'chicken',
+                        tx, ty,
+                        moveTimer: Math.random() * 2,
+                        dirX: Math.random() > 0.5 ? 1 : -1,
+                        dirY: Math.random() > 0.5 ? 1 : -1,
+                        state: 'idle'
+                    });
+                }
+            }
+        }
+
+        function updateFlyingTexts(dt) {
+            for (let i = flyingTexts.length - 1; i >= 0; i--) {
+                const ft = flyingTexts[i];
+                ft.y -= 40 * dt;
+                ft.life -= dt;
+                if (ft.life <= 0) flyingTexts.splice(i, 1);
+            }
+        }
+
+        // ===================== ОТРИСОВКА =====================
+        function drawMap() {
+            for (let ty = 0; ty < MAP_HEIGHT; ty++) {
+                for (let tx = 0; tx < MAP_WIDTH; tx++) {
+                    const tile = map[ty][tx];
+                    const x = tx * TILE_SIZE, y = ty * TILE_SIZE;
+                    ctx.fillStyle = '#7ec850';
+                    ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+                    ctx.fillStyle = '#6ab040';
+                    for (let i = 0; i < 3; i++) {
+                        let bx = x + 4 + (i * 7 + tx * 3) % 24, by = y + 4 + (i * 5 + ty * 2) % 24;
+                        ctx.fillRect(bx, by, 2, 4);
+                    }
+                    if (tile === TILE_STONE) {
+                        ctx.fillStyle = '#7a8c8d';
+                        ctx.fillRect(x + 2, y + 2, TILE_SIZE - 4, TILE_SIZE - 4);
+                        ctx.fillStyle = '#5b6e6f';
+                        ctx.beginPath(); ctx.arc(x + TILE_SIZE/2, y + TILE_SIZE/2, 10, 0, Math.PI*2); ctx.fill();
+                    } else if (tile === TILE_TREE) {
+                        ctx.fillStyle = '#8b5a2b';
+                        ctx.fillRect(x + 12, y + 16, 8, 16);
+                        ctx.fillStyle = '#2e7d32';
+                        ctx.beginPath(); ctx.moveTo(x + 16, y + 4); ctx.lineTo(x + 4, y + 22); ctx.lineTo(x + 28, y + 22); ctx.closePath(); ctx.fill();
+                    } else if (tile === TILE_WATER) {
+                        ctx.fillStyle = '#4a90d9';
+                        ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+                        ctx.fillStyle = '#6bb3f0';
+                        ctx.beginPath(); ctx.arc(x + 10, y + 10, 5, 0, Math.PI*2); ctx.fill();
+                        ctx.beginPath(); ctx.arc(x + 22, y + 22, 5, 0, Math.PI*2); ctx.fill();
+                    }
+                }
+            }
+        }
+
+        function drawResources() {
+            for (let res of resources) {
+                if (res.state === 'respawning') continue;
+                const cx = res.tx * TILE_SIZE + TILE_SIZE/2, cy = res.ty * TILE_SIZE + TILE_SIZE/2;
+                ctx.save(); ctx.translate(cx, cy);
+                ctx.shadowColor = 'rgba(0,0,0,0.3)'; ctx.shadowBlur = 4; ctx.shadowOffsetY = 2;
+                const cfg = RESOURCE_TYPES[res.type];
+                if (res.type === 'stone') {
+                    ctx.fillStyle = cfg.color; ctx.beginPath(); ctx.arc(0, 0, 12, 0, Math.PI*2); ctx.fill();
+                } else if (res.type === 'wood') {
+                    ctx.fillStyle = '#8b5a2b'; ctx.fillRect(-5, -5, 10, 10);
+                    ctx.fillStyle = cfg.color; ctx.beginPath(); ctx.moveTo(0, -14); ctx.lineTo(-10, 4); ctx.lineTo(10, 4); ctx.closePath(); ctx.fill();
+                } else if (res.type === 'gold') {
+                    ctx.fillStyle = cfg.color; ctx.beginPath(); ctx.moveTo(0, -12); ctx.lineTo(8, 0); ctx.lineTo(0, 12); ctx.lineTo(-8, 0); ctx.closePath(); ctx.fill();
+                } else if (res.type === 'diamond') {
+                    ctx.fillStyle = cfg.color; ctx.beginPath(); ctx.moveTo(0, -10); ctx.lineTo(6, -2); ctx.lineTo(10, 0); ctx.lineTo(6, 2); ctx.lineTo(0, 10); ctx.lineTo(-6, 2); ctx.lineTo(-10, 0); ctx.lineTo(-6, -2); ctx.closePath(); ctx.fill();
+                }
+                ctx.restore();
+                if (res.state === 'mining' && activeMining && activeMining.resource === res) {
+                    const progress = (performance.now() / 1000 - activeMining.startTime) / activeMining.duration;
+                    const bw = 24, bh = 6, bx = cx - bw/2, by = res.ty * TILE_SIZE - 10;
+                    ctx.fillStyle = '#555'; ctx.fillRect(bx, by, bw, bh);
+                    ctx.fillStyle = cfg.color; ctx.fillRect(bx, by, bw * Math.min(progress, 1), bh);
+                }
+            }
+        }
+
+        function drawAnimals() {
+            for (let animal of animals) {
+                const cx = animal.tx * TILE_SIZE + TILE_SIZE/2, cy = animal.ty * TILE_SIZE + TILE_SIZE/2;
+                ctx.save(); ctx.translate(cx, cy);
+                if (animal.type === 'chicken') {
+                    ctx.fillStyle = '#f9a825';
+                    ctx.beginPath(); ctx.ellipse(0, 0, 8, 6, 0, 0, Math.PI*2); ctx.fill();
+                    ctx.fillStyle = '#ff5722';
+                    ctx.beginPath(); ctx.arc(4, -5, 3, 0, Math.PI*2); ctx.fill();
+                    ctx.fillStyle = '#000';
+                    ctx.beginPath(); ctx.arc(5, -6, 1, 0, Math.PI*2); ctx.fill();
+                }
+                ctx.restore();
+                if (animal.state === 'hunting' && activeMining && activeMining.animal === animal) {
+                    const progress = (performance.now() / 1000 - activeMining.startTime) / activeMining.duration;
+                    const bw = 24, bh = 6, bx = cx - bw/2, by = cy - 16;
+                    ctx.fillStyle = '#555'; ctx.fillRect(bx, by, bw, bh);
+                    ctx.fillStyle = '#f44336'; ctx.fillRect(bx, by, bw * Math.min(progress, 1), bh);
+                }
+            }
+        }
+
+        function drawPlayer() {
+            const skin = SKINS.find(s => s.id === equippedSkin) || SKINS[0];
+            ctx.save();
+            ctx.translate(player.x, player.y);
+            // Тень
+            ctx.fillStyle = 'rgba(0,0,0,0.25)';
+            ctx.beginPath(); ctx.ellipse(0, 6, 10, 6, 0, 0, Math.PI*2); ctx.fill();
+            // Ноги
+            ctx.strokeStyle = skin.colorBody;
+            ctx.lineWidth = 3;
+            ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(-6, 12); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(6, 12); ctx.stroke();
+            // Тело
+            ctx.beginPath(); ctx.moveTo(0, -6); ctx.lineTo(0, 0); ctx.stroke();
+            // Руки
+            ctx.beginPath(); ctx.moveTo(0, -6); ctx.lineTo(-8, 4); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(0, -6); ctx.lineTo(8, 4); ctx.stroke();
+            // Голова
+            ctx.fillStyle = skin.colorHead;
+            ctx.beginPath(); ctx.arc(0, -14, 8, 0, Math.PI*2); ctx.fill();
+            ctx.strokeStyle = '#000';
+            ctx.stroke();
+            // Глаза
+            ctx.fillStyle = '#fff';
+            ctx.beginPath(); ctx.arc(-3, -16, 2, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.arc(3, -16, 2, 0, Math.PI*2); ctx.fill();
+            ctx.fillStyle = '#000';
+            ctx.beginPath(); ctx.arc(-3, -16, 1, 0, Math.PI*2); ctx.fill();
+            ctx.beginPath(); ctx.arc(3, -16, 1, 0, Math.PI*2); ctx.fill();
+            // Шляпа
+            if (skin.hat === 'cowboy') {
+                ctx.fillStyle = '#5d4037';
+                ctx.fillRect(-10, -28, 20, 6);
+                ctx.fillRect(-6, -34, 12, 6);
+            } else if (skin.hat === 'helmet') {
+                ctx.fillStyle = '#9e9e9e';
+                ctx.beginPath(); ctx.arc(0, -18, 9, Math.PI, 0); ctx.fill();
+            }
+            ctx.restore();
+
+            if (activeMining) {
+                const elapsed = (performance.now() / 1000 - activeMining.startTime) % 0.5;
+                for (let i = 0; i < 2; i++) {
+                    const alpha = 1 - elapsed / 0.5;
+                    ctx.strokeStyle = `rgba(255,255,255,${alpha})`;
+                    ctx.lineWidth = 2;
+                    ctx.beginPath();
+                    ctx.arc(player.x, player.y, player.radius + elapsed * 20 + i * 5, 0, Math.PI*2);
+                    ctx.stroke();
+                }
+            }
+        }
+
+        function drawPortal() {
+            if (!portal) return;
+            const cx = portal.tx * TILE_SIZE + TILE_SIZE/2, cy = portal.ty * TILE_SIZE + TILE_SIZE/2;
+            const t = performance.now() / 1000;
+            const glow = 0.5 + 0.5 * Math.sin(t * 5);
+            ctx.save(); ctx.translate(cx, cy);
+            ctx.shadowColor = '#a0f'; ctx.shadowBlur = 12;
+            ctx.fillStyle = `rgba(180, 0, 255, ${0.6+glow*0.3})`;
+            ctx.beginPath(); ctx.arc(0, 0, 14, 0, Math.PI*2); ctx.fill();
+            ctx.fillStyle = '#fff';
+            ctx.beginPath(); ctx.arc(0, 0, 8, 0, Math.PI*2); ctx.fill();
+            ctx.restore();
+        }
+
+        function drawHUD() {
+            ctx.fillStyle = '#fff'; ctx.font = 'bold 20px "Courier New"'; ctx.textAlign = 'left';
+            ctx.fillText(`💰 ${balance}`, 15, 35);
+            const progressX = 200, progressY = 20, progressW = 200, progressH = 14;
+            ctx.fillStyle = '#333'; ctx.fillRect(progressX, progressY, progressW, progressH);
+            const progress = Math.min(1, balance / targetMoney);
+            ctx.fillStyle = '#ffd700'; ctx.fillRect(progressX, progressY, progressW * progress, progressH);
+            ctx.strokeStyle = '#fff'; ctx.strokeRect(progressX, progressY, progressW, progressH);
+            ctx.fillStyle = '#fff'; ctx.font = '14px "Courier New"'; ctx.textAlign = 'center';
+            ctx.fillText(`Уровень ${currentLevel}`, progressX + progressW/2, progressY - 8);
+            ctx.fillText(`${balance}/${targetMoney}`, progressX + progressW/2, progressY + progressH + 12);
+
+            const invX = CANVAS_WIDTH - 120, invY = 20;
+            ctx.textAlign = 'left'; ctx.font = '14px "Courier New"';
+            let iy = invY;
+            const resourcesList = [
+                { key: 'stone', icon: '🪨' },
+                { key: 'wood', icon: '🪵' },
+                { key: 'gold', icon: '✨' },
+                { key: 'diamond', icon: '💎' },
+                { key: 'meat', icon: '🍗' }
+            ];
+            for (let res of resourcesList) {
+                ctx.fillStyle = '#eee';
+                ctx.fillText(`${res.icon} ${inventory[res.key]}`, invX, iy);
+                iy += 20;
+            }
+
+            const menuX = CANVAS_WIDTH - 40, menuY = CANVAS_HEIGHT - 40;
+            ctx.fillStyle = '#333'; ctx.fillRect(menuX - 15, menuY - 15, 30, 30);
+            ctx.fillStyle = '#fff'; ctx.font = '22px "Courier New"'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillText('☰', menuX, menuY);
+            canvas.menuButtonRect = { x: menuX - 15, y: menuY - 15, w: 30, h: 30 };
+        }
+
+        function drawFlyingTexts() {
+            for (let ft of flyingTexts) {
+                ctx.fillStyle = `rgba(255,215,0,${Math.min(1, ft.life)})`;
+                ctx.font = 'bold 18px "Courier New"'; ctx.textAlign = 'center';
+                ctx.fillText(ft.text, ft.x, ft.y);
+            }
+        }
+
+        function drawButton(x, y, w, h, text, color, active = true) {
+            ctx.fillStyle = active ? color : '#555';
+            ctx.fillRect(x, y, w, h);
+            ctx.fillStyle = '#fff'; ctx.font = '20px "Courier New"'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillText(text, x + w/2, y + h/2);
+            ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+        }
+
+        function drawMenu() {
+            ctx.fillStyle = 'rgba(0,0,0,0.7)'; ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+            ctx.fillStyle = '#fff'; ctx.font = 'bold 40px "Courier New"'; ctx.textAlign = 'center';
+            ctx.fillText("Miner's Quest", CANVAS_WIDTH/2, 150);
+            ctx.font = '20px "Courier New"';
+            ctx.fillText('Добывай ресурсы, крафти, проходи уровни!', CANVAS_WIDTH/2, 200);
+            const btnW = 200, btnH = 50, startY = 270, gap = 70;
+            drawButton(CANVAS_WIDTH/2 - btnW/2, startY, btnW, btnH, 'Играть', '#4caf50');
+            drawButton(CANVAS_WIDTH/2 - btnW/2, startY + gap, btnW, btnH, 'Магазин', gameWasStarted ? '#2196f3' : '#555', gameWasStarted);
+            drawButton(CANVAS_WIDTH/2 - btnW/2, startY + gap*2, btnW, btnH, 'Как играть?', '#ff9800');
+            drawButton(CANVAS_WIDTH/2 - btnW/2, startY + gap*3, btnW, btnH, 'Сбросить', '#f44336');
+            canvas.menuButtons = [
+                { x: CANVAS_WIDTH/2 - btnW/2, y: startY, w: btnW, h: btnH, action: 'play' },
+                { x: CANVAS_WIDTH/2 - btnW/2, y: startY + gap, w: btnW, h: btnH, action: 'shop', active: gameWasStarted },
+                { x: CANVAS_WIDTH/2 - btnW/2, y: startY + gap*2, w: btnW, h: btnH, action: 'howto' },
+                { x: CANVAS_WIDTH/2 - btnW/2, y: startY + gap*3, w: btnW, h: btnH, action: 'reset' }
+            ];
+        }
+
+        function drawHowToPlay() {
+            ctx.fillStyle = 'rgba(0,0,0,0.8)'; ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+            ctx.fillStyle = '#fff'; ctx.font = 'bold 28px "Courier New"'; ctx.textAlign = 'center';
+            ctx.fillText('Как играть', CANVAS_WIDTH/2, 80);
+            ctx.font = '16px "Courier New"'; ctx.textAlign = 'left';
+            const infoX = 60, infoY = 140;
+            const lines = [
+                '🎮 Управление: WASD / стрелки — движение',
+                '⚡ E / Пробел — добыча ресурсов или охота',
+                '🛒 M — магазин (во время игры)',
+                '⬆️ Собирай ресурсы: камень, дерево, золото, алмазы, мясо',
+                '💰 Продавай ресурсы в магазине за монеты',
+                '🔨 Крафти предметы из ресурсов (вкладка Крафт в магазине)',
+                '🔼 Набери нужную сумму, чтобы открыть портал на следующий уровень',
+                '💾 Прогресс сохраняется автоматически'
+            ];
+            for (let i = 0; i < lines.length; i++) {
+                ctx.fillText(lines[i], infoX, infoY + i * 30);
+            }
+            const btnW = 200, btnH = 50;
+            drawButton(CANVAS_WIDTH/2 - btnW/2, CANVAS_HEIGHT - 100, btnW, btnH, 'Назад', '#888');
+            canvas.howtoButtons = [{ x: CANVAS_WIDTH/2 - btnW/2, y: CANVAS_HEIGHT - 100, w: btnW, h: btnH, action: 'back' }];
+        }
+
+        function drawPauseMenu() {
+            ctx.fillStyle = 'rgba(0,0,0,0.7)'; ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+            ctx.fillStyle = '#fff'; ctx.font = 'bold 36px "Courier New"'; ctx.textAlign = 'center';
+            ctx.fillText('Пауза', CANVAS_WIDTH/2, 200);
+            const btnW = 200, btnH = 50, startY = 280, gap = 70;
+            drawButton(CANVAS_WIDTH/2 - btnW/2, startY, btnW, btnH, 'Продолжить', '#4caf50');
+            drawButton(CANVAS_WIDTH/2 - btnW/2, startY + gap, btnW, btnH, 'Магазин', '#2196f3');
+            drawButton(CANVAS_WIDTH/2 - btnW/2, startY + gap*2, btnW, btnH, 'Главное меню', '#f44336');
+            canvas.pauseButtons = [
+                { x: CANVAS_WIDTH/2 - btnW/2, y: startY, w: btnW, h: btnH, action: 'resume' },
+                { x: CANVAS_WIDTH/2 - btnW/2, y: startY + gap, w: btnW, h: btnH, action: 'shop' },
+                { x: CANVAS_WIDTH/2 - btnW/2, y: startY + gap*2, w: btnW, h: btnH, action: 'menu' }
+            ];
+        }
+
+        function drawShopOverlay() {
+            ctx.fillStyle = 'rgba(0,0,0,0.85)'; ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+            ctx.fillStyle = '#fff'; ctx.font = 'bold 28px "Courier New"'; ctx.textAlign = 'center';
+            ctx.fillText('Магазин', CANVAS_WIDTH/2, 50);
+            ctx.font = '18px "Courier New"';
+            ctx.fillText(`Баланс: ${balance}`, CANVAS_WIDTH/2, 85);
+
+            const tabY = 110, tabW = 100, tabH = 30;
+            const tabs = ['Улучшения', 'Инструменты', 'Скины', 'Крафт', 'Продажа'];
+            if (!canvas.shopTab) canvas.shopTab = 0;
+            canvas.shopTabButtons = [];
+            for (let i = 0; i < tabs.length; i++) {
+                const tx = 40 + i * (tabW + 10);
+                drawButton(tx, tabY, tabW, tabH, tabs[i], i === canvas.shopTab ? '#4caf50' : '#555');
+                canvas.shopTabButtons.push({ x: tx, y: tabY, w: tabW, h: tabH, action: 'tab', index: i });
+            }
+
+            const contentY = 150;
+            canvas.shopItems = [];
+            if (canvas.shopTab === 0) drawUpgradesTab(contentY);
+            else if (canvas.shopTab === 1) drawToolsTab(contentY);
+            else if (canvas.shopTab === 2) drawSkinsTab(contentY);
+            else if (canvas.shopTab === 3) drawCraftTab(contentY);
+            else if (canvas.shopTab === 4) drawSellTab(contentY);
+
+            drawButton(CANVAS_WIDTH/2 - 80, CANVAS_HEIGHT - 60, 160, 44, 'Закрыть', '#888');
+            canvas.shopCloseButton = { x: CANVAS_WIDTH/2 - 80, y: CANVAS_HEIGHT - 60, w: 160, h: 44, action: 'close_shop' };
+        }
+
+        function drawShopItem(y, label, cost, action, active, highlight = false) {
+            const x = CANVAS_WIDTH/2 - 160;
+            ctx.fillStyle = active ? '#333' : '#555';
+            if (highlight) ctx.fillStyle = '#2e7d32';
+            ctx.fillRect(x, y, 320, 44);
+            ctx.fillStyle = '#fff'; ctx.font = '14px "Courier New"'; ctx.textAlign = 'center';
+            ctx.fillText(`${label} (${cost})`, CANVAS_WIDTH/2, y + 28);
+        }
+
+        function drawUpgradesTab(yStart) {
+            const lineH = 60;
+            drawShopItem(yStart, '⚡ Улучшить скорость', `${PRICE_SPEED}`, 'buy_speed', balance >= PRICE_SPEED);
+            drawShopItem(yStart + lineH, '⛏ Ускорение добычи', upgrades.mining >= MAX_MINING ? 'Макс.' : `${PRICE_MINING}`, 'buy_mining', balance >= PRICE_MINING && upgrades.mining < MAX_MINING);
+            drawShopItem(yStart + lineH*2, '💎 Бонус к деньгам', upgrades.bonus ? 'Куплено' : `${PRICE_BONUS}`, 'buy_bonus', balance >= PRICE_BONUS && !upgrades.bonus);
+            canvas.shopItems = [
+                { x: CANVAS_WIDTH/2 - 160, y: yStart, w: 320, h: 50, action: 'buy_speed' },
+                { x: CANVAS_WIDTH/2 - 160, y: yStart + lineH, w: 320, h: 50, action: 'buy_mining' },
+                { x: CANVAS_WIDTH/2 - 160, y: yStart + lineH*2, w: 320, h: 50, action: 'buy_bonus' }
+            ];
+        }
+
+        function drawToolsTab(yStart) {
+            const lineH = 60;
+            drawShopItem(yStart, '🪨 Кирка (камень x2)', upgrades.tools.stone ? 'Есть' : `${PRICE_TOOL_STONE}`, 'buy_tool_stone', balance >= PRICE_TOOL_STONE && !upgrades.tools.stone);
+            drawShopItem(yStart + lineH, '🪓 Топор (дерево x2)', upgrades.tools.wood ? 'Есть' : `${PRICE_TOOL_WOOD}`, 'buy_tool_wood', balance >= PRICE_TOOL_WOOD && !upgrades.tools.wood);
+            drawShopItem(yStart + lineH*2, '⛏ Золотая кирка (золото x2)', upgrades.tools.gold ? 'Есть' : `${PRICE_TOOL_GOLD}`, 'buy_tool_gold', balance >= PRICE_TOOL_GOLD && !upgrades.tools.gold);
+            canvas.shopItems = [
+                { x: CANVAS_WIDTH/2 - 160, y: yStart, w: 320, h: 50, action: 'buy_tool_stone' },
+                { x: CANVAS_WIDTH/2 - 160, y: yStart + lineH, w: 320, h: 50, action: 'buy_tool_wood' },
+                { x: CANVAS_WIDTH/2 - 160, y: yStart + lineH*2, w: 320, h: 50, action: 'buy_tool_gold' }
+            ];
+        }
+
+        function drawSkinsTab(yStart) {
+            const lineH = 70;
+            canvas.shopItems = [];
+            for (let i = 0; i < SKINS.length; i++) {
+                const skin = SKINS[i];
+                const owned = ownedSkins.includes(skin.id);
+                const canBuy = !owned && balance >= skin.cost && currentLevel >= skin.level;
+                const text = owned ? 'Надет' : (currentLevel < skin.level ? `Ур. ${skin.level}` : `${skin.cost} мон.`);
+                drawShopItem(yStart + i * lineH, skin.name, text, 'buy_skin_' + skin.id, canBuy || owned, skin.id === equippedSkin);
+                canvas.shopItems.push({ x: CANVAS_WIDTH/2 - 160, y: yStart + i * lineH, w: 320, h: 50, action: 'buy_skin_' + skin.id });
+            }
+        }
+
+        function drawCraftTab(yStart) {
+            const lineH = 70;
+            canvas.shopItems = [];
+            for (let i = 0; i < CRAFT_RECIPES.length; i++) {
+                const recipe = CRAFT_RECIPES[i];
+                const can = canCraft(recipe);
+                drawShopItem(yStart + i * lineH, recipe.name, `Требуется: ${Object.entries(recipe.cost).map(([r, a]) => `${a} ${RESOURCE_TYPES[r]?.name || r}`).join(', ')}`, 'craft_' + i, can);
+                canvas.shopItems.push({ x: CANVAS_WIDTH/2 - 160, y: yStart + i * lineH, w: 320, h: 50, action: 'craft_' + i });
+            }
+        }
+
+        function drawSellTab(yStart) {
+            const lineH = 50;
+            canvas.shopItems = [];
+            const resList = [
+                { key: 'stone', name: 'Камень', price: 10 },
+                { key: 'wood', name: 'Дерево', price: 15 },
+                { key: 'gold', name: 'Золото', price: 30 },
+                { key: 'diamond', name: 'Алмаз', price: 60 },
+                { key: 'meat', name: 'Мясо', price: 5 }
+            ];
+            for (let i = 0; i < resList.length; i++) {
+                const item = resList[i];
+                const amount = inventory[item.key];
+                drawShopItem(yStart + i * lineH, `${item.name} (${amount} шт.)`, `Продать по ${item.price}`, 'sell_' + item.key, amount > 0);
+                canvas.shopItems.push({ x: CANVAS_WIDTH/2 - 160, y: yStart + i * lineH, w: 320, h: 44, action: 'sell_' + item.key });
+            }
+        }
+
+        // ===================== ИГРОВОЙ ЦИКЛ =====================
+        function updatePlaying(dt) {
+            if (speedBoostTimer > 0) {
+                speedBoostTimer -= dt;
+                if (speedBoostTimer < 0) speedBoostTimer = 0;
+            }
+            if (!activeMining) {
+                let dx = 0, dy = 0;
+                if (keys['ArrowLeft'] || keys['KeyA']) dx -= 1;
+                if (keys['ArrowRight'] || keys['KeyD']) dx += 1;
+                if (keys['ArrowUp'] || keys['KeyW']) dy -= 1;
+                if (keys['ArrowDown'] || keys['KeyS']) dy += 1;
+                if (dx !== 0 || dy !== 0) {
+                    const len = Math.sqrt(dx*dx + dy*dy);
+                    dx /= len; dy /= len;
+                    let speed = BASE_SPEED * (1 + upgrades.speed * 0.2);
+                    if (speedBoostTimer > 0) speed *= 1.5;
+                    tryMove(dx * speed * dt, dy * speed * dt);
+                    player.dirX = dx; player.dirY = dy;
+                    player.walkCycle += speed * dt * 0.02;
+                }
+            }
+            if (activeMining) {
+                const now = performance.now() / 1000;
+                if (now - activeMining.startTime >= activeMining.duration) finishMining();
+            }
+            updateResources(dt);
+            updateAnimals(dt);
+            updateFlyingTexts(dt);
+        }
+
+        function renderPlaying() {
+            drawMap();
+            drawResources();
+            drawAnimals();
+            drawPortal();
+            drawPlayer();
+            drawFlyingTexts();
+            drawHUD();
+        }
+
+        // ===================== ОБРАБОТЧИКИ =====================
+        function handleKeyDown(e) {
+            if (gameState === STATE_SHOP || gameState === STATE_MENU || gameState === STATE_HOWTO) return;
+            if (gameState === STATE_PAUSED) {
+                if (e.code === 'Escape') resumeGame();
+                return;
+            }
+            keys[e.code] = true;
+            if ((e.code === 'KeyE' || e.code === 'Space') && gameState === STATE_PLAYING) {
+                e.preventDefault();
+                if (!activeMining) {
+                    if (portal) {
+                        const pcx = portal.tx * TILE_SIZE + TILE_SIZE/2, pcy = portal.ty * TILE_SIZE + TILE_SIZE/2;
+                        if (Math.hypot(player.x - pcx, player.y - pcy) < TILE_SIZE * 1.5) {
+                            advanceLevel();
+                            return;
+                        }
+                    }
+                    const res = findNearbyResource();
+                    if (res) startMining(res);
+                    else {
+                        const animal = findNearbyAnimal();
+                        if (animal) startHunting(animal);
+                    }
+                }
+            }
+            if (e.code === 'KeyM' && gameState === STATE_PLAYING) openShop();
+            if (e.code === 'Escape' && gameState === STATE_PLAYING) pauseGame();
+        }
+
+        function handleKeyUp(e) { keys[e.code] = false; }
+
+        function handleClick(e) {
+            const { x, y } = getCanvasCoords(e);
+            if (gameState === STATE_MENU && canvas.menuButtons) {
+                for (let btn of canvas.menuButtons) {
+                    if (x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h) {
+                        if (btn.action === 'play') startGame();
+                        else if (btn.action === 'shop' && btn.active) openShop();
+                        else if (btn.action === 'howto') gameState = STATE_HOWTO;
+                        else if (btn.action === 'reset') resetProgress();
+                    }
+                }
+            } else if (gameState === STATE_HOWTO && canvas.howtoButtons) {
+                for (let btn of canvas.howtoButtons) {
+                    if (x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h) {
+                        if (btn.action === 'back') gameState = STATE_MENU;
+                    }
+                }
+            } else if (gameState === STATE_PAUSED && canvas.pauseButtons) {
+                for (let btn of canvas.pauseButtons) {
+                    if (x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h) {
+                        if (btn.action === 'resume') resumeGame();
+                        else if (btn.action === 'shop') openShop();
+                        else if (btn.action === 'menu') goToMainMenu();
+                    }
+                }
+            } else if (gameState === STATE_SHOP) {
+                // Вкладки
+                if (canvas.shopTabButtons) {
+                    for (let btn of canvas.shopTabButtons) {
+                        if (x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h) {
+                            canvas.shopTab = btn.index;
+                            return;
+                        }
+                    }
+                }
+                // Товары
+                if (canvas.shopItems) {
+                    for (let item of canvas.shopItems) {
+                        if (x >= item.x && x <= item.x + item.w && y >= item.y && y <= item.y + item.h) {
+                            handleShopAction(item.action);
+                            return;
+                        }
+                    }
+                }
+                // Закрыть
+                if (canvas.shopCloseButton && x >= canvas.shopCloseButton.x && x <= canvas.shopCloseButton.x + canvas.shopCloseButton.w && y >= canvas.shopCloseButton.y && y <= canvas.shopCloseButton.y + canvas.shopCloseButton.h) {
+                    closeShop();
+                }
+            } else if (gameState === STATE_PLAYING && canvas.menuButtonRect) {
+                const btn = canvas.menuButtonRect;
+                if (x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h) pauseGame();
+            }
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+
+        function handleShopAction(action) {
+            if (action === 'buy_speed') buyUpgrade('speed');
+            else if (action === 'buy_mining') buyUpgrade('mining');
+            else if (action === 'buy_bonus') buyUpgrade('bonus');
+            else if (action.startsWith('buy_tool_')) {
+                const tool = action.split('_')[2];
+                buyTool(tool);
+            } else if (action.startsWith('buy_skin_')) {
+                const skinId = action.substring(9);
+                buySkin(skinId);
+            } else if (action.startsWith('craft_')) {
+                const index = parseInt(action.split('_')[1]);
+                if (index >= 0 && index < CRAFT_RECIPES.length && canCraft(CRAFT_RECIPES[index])) {
+                    craft(CRAFT_RECIPES[index]);
+                }
+            } else if (action.startsWith('sell_')) {
+                const resType = action.substring(5);
+                sellResource(resType);
+            }
+        }
+
+        function buyUpgrade(type) {
+            if (type === 'speed' && balance >= PRICE_SPEED) { balance -= PRICE_SPEED; upgrades.speed++; saveGame(); }
+            else if (type === 'mining' && upgrades.mining < MAX_MINING && balance >= PRICE_MINING) { balance -= PRICE_MINING; upgrades.mining++; saveGame(); }
+            else if (type === 'bonus' && !upgrades.bonus && balance >= PRICE_BONUS) { balance -= PRICE_BONUS; upgrades.bonus = true; saveGame(); }
+        }
+
+        function buyTool(tool) {
+            const prices = { stone: PRICE_TOOL_STONE, wood: PRICE_TOOL_WOOD, gold: PRICE_TOOL_GOLD };
+            if (!upgrades.tools[tool] && balance >= prices[tool]) {
+                balance -= prices[tool];
+                upgrades.tools[tool] = true;
+                saveGame();
+            }
+        }
+
+        function buySkin(skinId) {
+            const skin = SKINS.find(s => s.id === skinId);
+            if (!skin || ownedSkins.includes(skinId)) return;
+            if (balance >= skin.cost && currentLevel >= skin.level) {
+                balance -= skin.cost;
+                ownedSkins.push(skinId);
+                equippedSkin = skinId;
+                saveGame();
+            }
+        }
+
+        function sellResource(type) {
+            const prices = { stone: 10, wood: 15, gold: 30, diamond: 60, meat: 5 };
+            if (inventory[type] > 0) {
+                const amount = inventory[type];
+                balance += amount * prices[type];
+                inventory[type] = 0;
+                saveGame();
+            }
+        }
+
+        // ===================== УПРАВЛЕНИЕ СОСТОЯНИЯМИ =====================
+        function startGame() {
+            currentLevel = 1;
+            targetMoney = BASE_TARGET;
+            portal = null;
+            generateMap(currentLevel);
+            generateResources(currentLevel);
+            generateAnimals(currentLevel);
+            player.x = CANVAS_WIDTH/2; player.y = CANVAS_HEIGHT/2;
+            activeMining = null;
+            flyingTexts = [];
+            gameState = STATE_PLAYING;
+            gameWasStarted = true;
+            loadGame();
+        }
+
+        function advanceLevel() {
+            currentLevel++;
+            targetMoney = BASE_TARGET + (currentLevel - 1) * TARGET_PER_LEVEL;
+            portal = null;
+            generateMap(currentLevel);
+            generateResources(currentLevel);
+            generateAnimals(currentLevel);
+            player.x = CANVAS_WIDTH/2; player.y = CANVAS_HEIGHT/2;
+            activeMining = null;
+            flyingTexts = [];
+            saveGame();
+            playLevelUpSound();
+        }
+
+        function pauseGame() { gameState = STATE_PAUSED; }
+        function resumeGame() { gameState = STATE_PLAYING; }
+        function openShop() {
+            if (!gameWasStarted && gameState === STATE_MENU) return;
+            canvas.preShopState = gameState;
+            gameState = STATE_SHOP;
+            canvas.shopTab = 0;
+        }
+        function closeShop() { gameState = canvas.preShopState || STATE_MENU; }
+        function goToMainMenu() { gameState = STATE_MENU; activeMining = null; saveGame(); }
+
+        function resetProgress() {
+            if (confirm('Сбросить весь прогресс?')) {
+                localStorage.removeItem('minersQuest_save');
+                inventory = { stone: 0, wood: 0, gold: 0, diamond: 0, meat: 0 };
+                balance = 0;
+                upgrades = { speed: 0, mining: 0, bonus: false, tools: { stone: false, wood: false, gold: false } };
+                ownedSkins = ['default']; equippedSkin = 'default';
+                gameWasStarted = false; currentLevel = 1; targetMoney = BASE_TARGET; portal = null;
+                miningBoostActive = false; goldPickaxeActive = false;
+            }
+        }
+
+        // ===================== СОХРАНЕНИЕ =====================
+        function saveGame() {
+            const data = {
+                balance, upgrades, inventory, currentLevel, targetMoney, gameWasStarted,
+                ownedSkins, equippedSkin, miningBoostActive, goldPickaxeActive
+            };
+            localStorage.setItem('minersQuest_save', JSON.stringify(data));
+        }
+
+        function loadGame() {
+            const saved = localStorage.getItem('minersQuest_save');
+            if (saved) {
+                try {
+                    const data = JSON.parse(saved);
+                    balance = data.balance || 0;
+                    upgrades = data.upgrades || { speed: 0, mining: 0, bonus: false, tools: { stone: false, wood: false, gold: false } };
+                    inventory = data.inventory || { stone: 0, wood: 0, gold: 0, diamond: 0, meat: 0 };
+                    currentLevel = data.currentLevel || 1;
+                    targetMoney = data.targetMoney || BASE_TARGET;
+                    gameWasStarted = data.gameWasStarted || false;
+                    ownedSkins = data.ownedSkins || ['default'];
+                    equippedSkin = data.equippedSkin || 'default';
+                    miningBoostActive = data.miningBoostActive || false;
+                    goldPickaxeActive = data.goldPickaxeActive || false;
+                } catch(e) {}
+            }
+        }
+
+        // ===================== ЗВУК =====================
+        function playCollectSound(type) {
+            if (!soundEnabled || !audioCtx) return;
+            const now = audioCtx.currentTime;
+            const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+            osc.type = 'triangle';
+            let freq = 600;
+            if (type === 'wood') freq = 500;
+            else if (type === 'gold') freq = 800;
+            else if (type === 'diamond') freq = 1000;
+            else if (type === 'meat') freq = 400;
+            osc.frequency.setValueAtTime(freq, now);
+            osc.frequency.exponentialRampToValueAtTime(freq*1.5, now+0.1);
+            gain.gain.setValueAtTime(0.3, now);
+            gain.gain.exponentialRampToValueAtTime(0.01, now+0.2);
+            osc.connect(gain); gain.connect(audioCtx.destination);
+            osc.start(now); osc.stop(now+0.2);
+        }
+
+        function playLevelUpSound() {
+            if (!soundEnabled || !audioCtx) return;
+            const now = audioCtx.currentTime;
+            for (let i = 0; i < 3; i++) {
+                const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+                osc.type = 'sine';
+                osc.frequency.value = 400 + i * 150;
+                gain.gain.setValueAtTime(0.2, now + i*0.1);
+                gain.gain.exponentialRampToValueAtTime(0.01, now + i*0.1 + 0.2);
+                osc.connect(gain); gain.connect(audioCtx.destination);
+                osc.start(now + i*0.1); osc.stop(now + i*0.1 + 0.2);
+            }
+        }
+
+        // ===================== ГЛАВНЫЙ ЦИКЛ =====================
+        let lastTime = performance.now();
+        function gameLoop(timestamp) {
+            const dt = Math.min(0.1, (timestamp - lastTime) / 1000);
+            lastTime = timestamp;
+            if (gameState === STATE_PLAYING) updatePlaying(dt);
+            ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+            if (gameState === STATE_MENU) {
+                ctx.fillStyle = '#2d2d2d'; ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+                drawMenu();
+            } else if (gameState === STATE_HOWTO) {
+                ctx.fillStyle = '#2d2d2d'; ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+                drawHowToPlay();
+            } else if (gameState === STATE_PLAYING) {
+                renderPlaying();
+            } else if (gameState === STATE_PAUSED) {
+                renderPlaying(); drawPauseMenu();
+            } else if (gameState === STATE_SHOP) {
+                if (canvas.preShopState === STATE_PLAYING) renderPlaying();
+                else { ctx.fillStyle = '#2d2d2d'; ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT); }
+                drawShopOverlay();
+            }
+            requestAnimationFrame(gameLoop);
+        }
+
+        // ===================== ИНИЦИАЛИЗАЦИЯ =====================
+        window.addEventListener('keydown', handleKeyDown);
+        window.addEventListener('keyup', handleKeyUp);
+        canvas.addEventListener('click', handleClick);
+        window.addEventListener('resize', () => {
+            const maxW = window.innerWidth, maxH = window.innerHeight;
+            const aspect = CANVAS_WIDTH / CANVAS_HEIGHT;
+            let w, h;
+            if (maxW / maxH > aspect) { h = maxH; w = h * aspect; }
+            else { w = maxW; h = w / aspect; }
+            canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
+        });
+        loadGame();
+        requestAnimationFrame(gameLoop);
+    })();
+</script>
+</body>
+</html>
